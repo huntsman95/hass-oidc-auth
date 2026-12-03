@@ -16,6 +16,8 @@ The core values for this integration are:
 
 Yes, this integration has been tested in production environments for multiple years and has almost full automated test coverage to test both security and regressions. Security issues as well as dependency updates are actively monitored through automated pipelines and [a security policy is available here](../SECURITY.md).
 
+Do note that exposing Home Assistant to the internet on its own, even without this integration, may not be secure. Make sure to read all recommendations by the HA devs on security before deciding to expose HA outside of your local network.
+
 ## What does this integration not do (yet)?
 
 The integration is currently very suitable for homelab use, but not for enterprise use, because these specs/todos have not been implemented yet:
@@ -30,15 +32,57 @@ These features are hard to implement correctly within a custom integration, as t
 
 For home use where users rarely change permissions/status, these features aren't commonly required. However, if you would like to help implement any of these specifications (while sticking to the value of 'Stability' and minimal Home Assistant core code patching), feel free to create a PR.
 
-## Why does this integration only allow for sign-in on mobile with a device code?
-Several attempts have been made at implementing a direct mobile sign-in, but due to many issues (which can be found in https://github.com/orgs/home-assistant/discussions/48 and https://github.com/christiaangoossens/hass-oidc-auth/discussions/95), an approach was chosen that works for all setups and all authentication methods. The mobile apps now show a code, which can be entered into either the Chrome (Android)/Safari (iOS) apps on the mobile device or on another computer, after which the app automatically links and continues with the setup.
+### Identity Provider/OpenID Provider (OP) support
+This integration is strictly Relying Party (RP) or client role only. Implementing the OP/IdP side of OIDC is not in scope and feature requests for it will be declined.
 
-If you would like to make another attempt at implementing direct sign-in anyway, please submit a PR.
+Implementation of the IdP role should be left only to apps that specialize in that role, such as Authelia, Authentik or Pocket-ID, as it requires a much stricter security posture and continuous security monitoring. There are many vulnerabilities and protocol specifics that a provider can run into if not implemented carefully and many CVEs are being found in them all the time. Home Assistant, at least in my opinion, simply will never be safe enough or security-focussed enough to take on this responsibility.
+
+If this feature is desired, it might be more worthwhile to add a simple IdP such as Pocket-ID to the HA apps store for HA OS, such that it can be easily installed from the UI, instead of attempting any implementation directly into Home Assistant.
+
+### SAML support
+This integration is strictly OIDC only. Implementation of SAML is not in scope and feature requests for it will be declined.
+
+While SAML has it's strenghts and weaknesses, the configuration and implementation of SAML is simply much harder, both on the developer and the user. OIDC is designed for a modern mobile-first world and therefore suits the needs of applications like Home Assistant much better. There are also many best-practices and security recommendations available for OIDC to make it suitable for many different environments.
+
+SAML could be made to work, but as many providers support both, and OIDC is the more native fit, no effort will be made to maintain SAML support for this integration.
+
+#### Is there any difference in the security profile between SAML and OIDC?
+
+No, in a well maintained and implemented client there is no difference in security profile between the standards. It is therefore not necessary to use SAML to 'improve safety'.
+
+## Why does this integration only allow for sign-in on mobile with a device code?
+Several attempts have been made at implementing a direct mobile sign-in, but due to many issues (which can be found in https://github.com/orgs/home-assistant/discussions/48 and https://github.com/christiaangoossens/hass-oidc-auth/discussions/95), an approach was chosen that works for all setups and all authentication methods. The mobile apps now show a 6-digit code and an address ending in `/auth/oidc/device`:
+
+1. Open that address in a browser on another device, such as your computer, and enter the code.
+2. Log in with your identity provider.
+3. Check that the code, device and IP address match what the app shows, and press **Confirm**.
+
+The app then signs in by itself. Keep the app open until it does. You can also use the browser on the same phone, as long as the app stays open in the background. If the address doesn't open, use a device on the same network as the phone.
+
+### Changes required in the HA mobile apps
+
+To be able to support all features required, the mobile apps will need to:
+
+- Use [Android Custom Tabs](https://developer.android.com/develop/ui/views/layout/webapps/overview-of-android-custom-tabs) on Android to show the login pages (at least for external URLs such as IdPs)
+- Use [ASWebAuthenticationSession](https://developer.apple.com/documentation/AuthenticationServices/ASWebAuthenticationSession) on iOS to show the login pages instead of WKWebView
+  - ASWebAuthenticationSession [has replaced SFSafariViewController](https://developer.apple.com/documentation/safariservices/sfsafariviewcontroller) for authentication purposes on iOS
+- Provide a method to return back to the app from that IdP through a deep link
+
+Only when those changes are made, will PR's to implement this be accepted.
+
+See the "Proposal" section of https://github.com/orgs/home-assistant/discussions/48 for more details on what the HA team will need to change for this functionality to work.
 
 ## I am using a proxy setup where my reverse proxy authenticates users
 This integration is intended to be public-facing (as most OIDC apps). If you are authenticating users at the reverse proxy level (such as if you are migrating from https://github.com/BeryJu/hass-auth-header), **you should remove this authentication layer after installing this integration.**.
 
 In general, make sure to set your Home Assistant configuration correctly for your reverse proxy as well (see https://www.home-assistant.io/integrations/http/#reverse-proxies). It is important that the original visitor IP is passed through to Home Assistant for optimal security.
+
+## Help! The login fails when my identity provider sends me back
+Your reverse proxy is probably misconfigured: it changes the address Home Assistant sees, for example `http` instead of `https`, or another host name or port. The integration builds its links from that address, so they will likely not work for your browser.
+
+When this happens, Home Assistant shows a repair in **Settings -> Repairs** with both addresses. To fix it, let your reverse proxy pass the original `Host`, `X-Forwarded-Port` and `X-Forwarded-Proto` headers, and add the proxy to `trusted_proxies` in the [`http` configuration](https://www.home-assistant.io/integrations/http/#reverse-proxies).
+
+If the proxy doesn't pass the visitor's IP address (`X-Forwarded-For`), every device looks like it is on the proxy's network. The app sign-in then never warns about a device on another network, and wrong codes from everyone count towards one limit.
 
 ## Help! I have no styling/CSS!
 Did you install the integration using HACS, or directly using the `hass-oidc-auth.zip` from the release? If so, this might be a bug. Please submit an issue so we can debug this.
@@ -47,6 +91,11 @@ If you installed the integration by cloning master/downloading the source code (
 
 Installing development builds is not recommended! See the question below for more information.
 
+## Help! The login page no longer sends me to OIDC
+A Home Assistant update may have changed its login page in a way this integration does not handle yet. The Home Assistant logs then show an error from `auth_oidc`.
+
+You can still log in with OIDC by opening `/auth/oidc/welcome` on your Home Assistant address, for example `https://homeassistant.example.com/auth/oidc/welcome`. Please also submit an issue with your Home Assistant version and the error from the logs.
+
 ## Why should I only install releases (either from Github or HACS) instead of using the source code?
 The `main` branch is in constant development, both manually (PR's) as well as automatically (Renovate Bot/dependency management). While a CI pipeline with tests is run on the `main` branch, manual tests are only performed upon PR merge and during the release creation.
 
@@ -54,6 +103,6 @@ Therefore, issues that occur because of the use of the `main` branch (or any oth
 
 Releases, available at [Releases](https://github.com/christiaangoossens/hass-oidc-auth/releases), by constrast, are immutable and tested manually before release. While a release may be deleted, releases cannot be altered after publishing.
 
-This ensures that - even if a security issue with my accounts occured - no malicious code enters an existing release and that the release is installed exactly as intended.
+This ensures that - even if a security issue with my accounts occurred - no malicious code enters an existing release and that the release is installed exactly as intended.
 
 HACS automatically - and only - uses these releases and is thus the recommended install method. If you want to install a release manually, please specifically use the `hass-oidc-auth.zip` (and not the release source code zip), such that you get styling.

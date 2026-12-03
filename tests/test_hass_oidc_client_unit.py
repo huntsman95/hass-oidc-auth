@@ -1,17 +1,17 @@
 """Unit tests for OIDC client token and security behavior."""
 
-# pylint: disable=protected-access
-
+import base64
 import hashlib
 import json
-import base64
 import time
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from homeassistant.core import HomeAssistant
-from joserfc import errors as joserfc_errors, jwt, jwk
+from joserfc import errors as joserfc_errors
+from joserfc import jwk, jwt
 
 from custom_components.auth_oidc.tools.oidc_client import (
     HTTPClientError,
@@ -22,6 +22,16 @@ from custom_components.auth_oidc.tools.oidc_client import (
     OIDCUserinfoInvalid,
     http_raise_for_status,
 )
+from custom_components.auth_oidc.tools.types import OIDCFlow
+
+TEST_FLOW: OIDCFlow = {"code_verifier": "verifier", "nonce": "nonce"}
+
+EC_CURVES: dict[str, Literal["P-256", "P-384", "P-521", "secp256k1"]] = {
+    "ES256": "P-256",
+    "ES384": "P-384",
+    "ES512": "P-521",
+    "ES256K": "secp256k1",
+}
 
 # List from https://jose.authlib.org/en/guide/algorithms/#json-web-signature
 ALL_ID_TOKEN_SIGNING_ALGORITHMS = (
@@ -108,14 +118,12 @@ def build_real_signed_token(
             "RSA", 2048, {"alg": algorithm, "use": "sig"}, private=True, auto_kid=True
         )
     elif algorithm in ("ES256", "ES384", "ES512", "ES256K"):
-        curve = {
-            "ES256": "P-256",
-            "ES384": "P-384",
-            "ES512": "P-521",
-            "ES256K": "secp256k1",
-        }[algorithm]
         key = jwk.generate_key(
-            "EC", curve, {"alg": algorithm, "use": "sig"}, private=True, auto_kid=True
+            "EC",
+            EC_CURVES[algorithm],
+            {"alg": algorithm, "use": "sig"},
+            private=True,
+            auto_kid=True,
         )
     elif algorithm in ("Ed25519", "Ed448"):
         key = jwk.generate_key(
@@ -140,22 +148,9 @@ def build_real_signed_token(
 
 
 @pytest.mark.asyncio
-async def test_complete_token_flow_rejects_missing_state(hass: HomeAssistant):
-    """Flow state must exist; missing state should fail closed."""
-    client = make_client(hass)
-
-    result = await client.async_complete_token_flow(
-        "https://example.com/callback", "code", "missing-state"
-    )
-
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_complete_token_flow_rejects_nonce_mismatch(hass: HomeAssistant):
     """Nonce mismatch should reject the token flow."""
     client = make_client(hass)
-    client.flows["state-1"] = {"code_verifier": "verifier", "nonce": "expected"}
 
     with (
         patch.object(
@@ -175,18 +170,18 @@ async def test_complete_token_flow_rejects_nonce_mismatch(hass: HomeAssistant):
         ),
     ):
         result = await client.async_complete_token_flow(
-            "https://example.com/callback", "code", "state-1"
+            "https://example.com/callback",
+            "code",
+            {"code_verifier": "verifier", "nonce": "expected"},
         )
 
     assert result is None
-    assert "state-1" not in client.flows
 
 
 @pytest.mark.asyncio
 async def test_complete_token_flow_handles_token_request_failure(hass: HomeAssistant):
     """Token endpoint failures should return None to caller."""
     client = make_client(hass)
-    client.flows["state-2"] = {"code_verifier": "verifier", "nonce": "nonce"}
 
     with (
         patch.object(
@@ -201,7 +196,48 @@ async def test_complete_token_flow_handles_token_request_failure(hass: HomeAssis
         ),
     ):
         result = await client.async_complete_token_flow(
-            "https://example.com/callback", "code", "state-2"
+            "https://example.com/callback", "code", TEST_FLOW
+        )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_json",
+    [
+        AsyncMock(return_value={"access_token": "access"}),
+        AsyncMock(return_value={"id_token": None, "access_token": "access"}),
+        AsyncMock(return_value={"id_token": "id"}),
+        AsyncMock(return_value=["not", "an", "object"]),
+        AsyncMock(side_effect=json.JSONDecodeError("Expecting value", "", 0)),
+    ],
+    ids=["no_id_token", "null_id_token", "no_access_token", "not_an_object", "no_json"],
+)
+async def test_complete_token_flow_rejects_malformed_token_response(
+    hass: HomeAssistant, read_json: AsyncMock
+):
+    """A malformed token response fails the login instead of raising."""
+    client = make_client(hass)
+    response = MagicMock()
+    response.ok = True
+    response.json = read_json
+
+    context_manager = AsyncMock()
+    context_manager.__aenter__.return_value = response
+    session = MagicMock()
+    session.post.return_value = context_manager
+
+    with (
+        patch.object(
+            client,
+            "_fetch_discovery_document",
+            new=AsyncMock(return_value={"token_endpoint": "https://issuer/token"}),
+        ),
+        patch.object(client, "_get_http_session", new=AsyncMock(return_value=session)),
+    ):
+        result = await client.async_complete_token_flow(
+            "https://example.com/callback", "code", TEST_FLOW
         )
 
     assert result is None
@@ -255,6 +291,7 @@ async def test_parse_user_details_uses_userinfo_for_missing_claims(
             "_get_userinfo",
             new=AsyncMock(
                 return_value={
+                    "sub": "subject",
                     "name": "From UserInfo",
                     "preferred_username": "userinfo-user",
                     "groups": ["admins"],
@@ -264,7 +301,7 @@ async def test_parse_user_details_uses_userinfo_for_missing_claims(
     ):
         details = await client.parse_user_details({"sub": "subject"}, "access-token")
 
-    expected_sub = hashlib.sha256("https://issuer.subject".encode("utf-8")).hexdigest()
+    expected_sub = hashlib.sha256(b"https://issuer.subject").hexdigest()
     assert details["sub"] == expected_sub
     assert details["display_name"] == "From UserInfo"
     assert details["username"] == "userinfo-user"
@@ -320,6 +357,137 @@ async def test_parse_user_details_admin_role_overrides_user_role(
 
 
 @pytest.mark.asyncio
+async def test_parse_user_details_assigns_read_only_role(hass: HomeAssistant):
+    """Configured read-only role should map to system-read-only."""
+    client = make_client(
+        hass, roles={"user": "users", "admin": "admins", "read_only": "guests"}
+    )
+
+    with patch.object(
+        client,
+        "_fetch_discovery_document",
+        new=AsyncMock(return_value={"issuer": "https://issuer"}),
+    ):
+        details = await client.parse_user_details(
+            {
+                "sub": "subject",
+                "name": "Display Name",
+                "preferred_username": "username",
+                "groups": ["guests"],
+            },
+            "access-token",
+        )
+
+    assert details["role"] == "system-read-only"
+
+
+@pytest.mark.asyncio
+async def test_parse_user_details_read_only_role_overrides_user_role(
+    hass: HomeAssistant,
+):
+    """Read-only group should take precedence over the general user role."""
+    client = make_client(
+        hass, roles={"user": "users", "admin": "admins", "read_only": "guests"}
+    )
+
+    with patch.object(
+        client,
+        "_fetch_discovery_document",
+        new=AsyncMock(return_value={"issuer": "https://issuer"}),
+    ):
+        details = await client.parse_user_details(
+            {
+                "sub": "subject",
+                "name": "Display Name",
+                "preferred_username": "username",
+                "groups": ["users", "guests"],
+            },
+            "access-token",
+        )
+
+    assert details["role"] == "system-read-only"
+
+
+@pytest.mark.asyncio
+async def test_parse_user_details_admin_role_overrides_read_only_role(
+    hass: HomeAssistant,
+):
+    """Admin group should take precedence over the read-only group."""
+    client = make_client(
+        hass, roles={"user": "users", "admin": "admins", "read_only": "guests"}
+    )
+
+    with patch.object(
+        client,
+        "_fetch_discovery_document",
+        new=AsyncMock(return_value={"issuer": "https://issuer"}),
+    ):
+        details = await client.parse_user_details(
+            {
+                "sub": "subject",
+                "name": "Display Name",
+                "preferred_username": "username",
+                "groups": ["guests", "admins"],
+            },
+            "access-token",
+        )
+
+    assert details["role"] == "system-admin"
+
+
+@pytest.mark.asyncio
+async def test_parse_user_details_read_only_role_without_user_role(
+    hass: HomeAssistant,
+):
+    """Read-only members should be admitted even when they lack the user group."""
+    client = make_client(
+        hass, roles={"user": "users", "admin": "admins", "read_only": "guests"}
+    )
+
+    with patch.object(
+        client,
+        "_fetch_discovery_document",
+        new=AsyncMock(return_value={"issuer": "https://issuer"}),
+    ):
+        details = await client.parse_user_details(
+            {
+                "sub": "subject",
+                "name": "Display Name",
+                "preferred_username": "username",
+                "groups": ["guests"],
+            },
+            "access-token",
+        )
+
+    assert details["role"] == "system-read-only"
+
+
+@pytest.mark.asyncio
+async def test_parse_user_details_unset_read_only_role_keeps_previous_behaviour(
+    hass: HomeAssistant,
+):
+    """Without a read-only group configured, role assignment is unchanged."""
+    client = make_client(hass, roles={"user": "users", "admin": "admins"})
+
+    with patch.object(
+        client,
+        "_fetch_discovery_document",
+        new=AsyncMock(return_value={"issuer": "https://issuer"}),
+    ):
+        details = await client.parse_user_details(
+            {
+                "sub": "subject",
+                "name": "Display Name",
+                "preferred_username": "username",
+                "groups": ["users", "guests"],
+            },
+            "access-token",
+        )
+
+    assert details["role"] == "system-users"
+
+
+@pytest.mark.asyncio
 async def test_get_authorization_url_omits_pkce_when_disabled(
     hass: HomeAssistant,
 ):
@@ -333,16 +501,16 @@ async def test_get_authorization_url_omits_pkce_when_disabled(
             return_value={"authorization_endpoint": "https://issuer/authorize"}
         ),
     ):
-        url = await client.async_get_authorization_url(
+        result = await client.async_get_authorization_url(
             "https://example.com/callback", "state-xyz"
         )
 
-    assert url is not None
-    parsed = urlparse(url)
-    query = parse_qs(parsed.query)
+    assert result is not None
+    url, flow = result
+    query = parse_qs(urlparse(url).query)
 
     assert query["state"] == ["state-xyz"]
-    assert "nonce" in query
+    assert query["nonce"] == [flow["nonce"]]
     assert "code_challenge" not in query
     assert "code_challenge_method" not in query
 
@@ -370,7 +538,7 @@ async def test_parse_id_token_returns_none_when_kid_missing(hass: HomeAssistant)
 
 @pytest.mark.asyncio
 async def test_parse_id_token_returns_none_when_kid_not_found(hass: HomeAssistant):
-    """ID token with unknown kid should be rejected."""
+    """ID token with unknown kid should be rejected, also when keys have no kid."""
     client = make_client(hass)
     client.discovery_document = {
         "issuer": "https://issuer",
@@ -382,7 +550,7 @@ async def test_parse_id_token_returns_none_when_kid_not_found(hass: HomeAssistan
     with patch.object(
         client,
         "_fetch_jwks",
-        new=AsyncMock(return_value={"keys": [{"kid": "other"}]}),
+        new=AsyncMock(return_value={"keys": [{"kty": "RSA"}, {"kid": "other"}]}),
     ):
         parsed = await client._parse_id_token(token)
 
@@ -400,13 +568,15 @@ async def test_parse_id_token_rejects_hs_without_client_secret(hass: HomeAssista
 
     token = make_jwt({"alg": "HS256"})
 
-    with patch.object(
-        client,
-        "_fetch_jwks",
-        new=AsyncMock(return_value={"keys": []}),
+    with (
+        patch.object(
+            client,
+            "_fetch_jwks",
+            new=AsyncMock(return_value={"keys": []}),
+        ),
+        pytest.raises(OIDCIdTokenSigningAlgorithmInvalid),
     ):
-        with pytest.raises(OIDCIdTokenSigningAlgorithmInvalid):
-            await client._parse_id_token(token)
+        await client._parse_id_token(token)
 
 
 @pytest.mark.asyncio
@@ -451,13 +621,15 @@ async def test_parse_id_token_rejects_wrong_signing_algorithm(hass: HomeAssistan
 
     token = make_jwt({"alg": "HS256"})
 
-    with patch.object(
-        client,
-        "_fetch_jwks",
-        new=AsyncMock(return_value={"keys": []}),
+    with (
+        patch.object(
+            client,
+            "_fetch_jwks",
+            new=AsyncMock(return_value={"keys": []}),
+        ),
+        pytest.raises(OIDCIdTokenSigningAlgorithmInvalid),
     ):
-        with pytest.raises(OIDCIdTokenSigningAlgorithmInvalid):
-            await client._parse_id_token(token)
+        await client._parse_id_token(token)
 
 
 @pytest.mark.asyncio
@@ -600,7 +772,6 @@ async def test_complete_token_flow_omits_code_verifier_when_pkce_disabled(
 ):
     """When PKCE is disabled, token request should omit code_verifier."""
     client = make_client(hass, features={"disable_rfc7636": True})
-    client.flows["state-3"] = {"code_verifier": "verifier", "nonce": "nonce"}
 
     with (
         patch.object(
@@ -632,11 +803,11 @@ async def test_complete_token_flow_omits_code_verifier_when_pkce_disabled(
         ),
     ):
         result = await client.async_complete_token_flow(
-            "https://example.com/callback", "code", "state-3"
+            "https://example.com/callback", "code", TEST_FLOW
         )
 
     assert result is not None
-    token_params = make_token_request.await_args.args[1]
+    _, token_params = make_token_request.await_args_list[0].args
     assert "code_verifier" not in token_params
 
 
@@ -680,54 +851,45 @@ async def test_get_http_session_reuses_existing_session(hass: HomeAssistant):
     assert session is existing_session
 
 
-@pytest.mark.asyncio
-async def test_get_http_session_applies_tls_verify_flag(hass: HomeAssistant):
-    """Session helper should pass tls_verify setting into TCP connector."""
-    client = make_client(hass, network={"tls_verify": False})
-
-    with (
-        patch(
-            "custom_components.auth_oidc.tools.oidc_client.aiohttp.TCPConnector",
-            return_value=MagicMock(),
-        ) as tcp_connector,
-        patch(
-            "custom_components.auth_oidc.tools.oidc_client.aiohttp.ClientSession",
-            return_value=MagicMock(),
-        ),
-    ):
-        await client._get_http_session()
-
-    tcp_connector.assert_called_once_with(verify_ssl=False)
-
-
-@pytest.mark.asyncio
-async def test_get_http_session_uses_custom_ca_path(hass: HomeAssistant):
-    """Session helper should create SSL context when custom CA path is configured."""
-    client = make_client(
-        hass,
-        network={"tls_verify": True, "tls_ca_path": "/tmp/test-ca.pem"},
-    )
-    fake_ssl_context = object()
+@pytest.mark.parametrize(
+    ("network", "expected_ssl"),
+    [
+        ({}, True),
+        ({"tls_verify": False}, False),
+        ({"tls_verify": True, "tls_ca_path": "/tmp/test-ca.pem"}, "custom CA"),
+        ({"tls_verify": False, "tls_ca_path": "/tmp/test-ca.pem"}, False),
+    ],
+)
+async def test_get_http_session_tls_options(
+    hass: HomeAssistant, network: dict[str, Any], expected_ssl: Any
+):
+    """Verification on, off, or with a custom CA, where turning it off wins over a CA."""
+    client = make_client(hass, network=network)
 
     with (
         patch.object(
-            hass.loop,
-            "run_in_executor",
-            new=AsyncMock(return_value=fake_ssl_context),
-        ) as run_in_executor,
-        patch(
-            "custom_components.auth_oidc.tools.oidc_client.aiohttp.TCPConnector",
-            return_value=MagicMock(),
-        ) as tcp_connector,
-        patch(
-            "custom_components.auth_oidc.tools.oidc_client.aiohttp.ClientSession",
-            return_value=MagicMock(),
+            hass.loop, "run_in_executor", new=AsyncMock(return_value="custom CA")
         ),
+        patch(
+            "custom_components.auth_oidc.tools.oidc_client.aiohttp.TCPConnector"
+        ) as tcp_connector,
+        patch("custom_components.auth_oidc.tools.oidc_client.aiohttp.ClientSession"),
     ):
         await client._get_http_session()
 
-    run_in_executor.assert_awaited_once()
-    tcp_connector.assert_called_once_with(verify_ssl=True, ssl=fake_ssl_context)
+    tcp_connector.assert_called_once_with(ssl=expected_ssl)
+
+
+async def test_async_close_closes_the_session(hass: HomeAssistant):
+    """Closing the client closes its HTTP session, and is safe to repeat."""
+    client = make_client(hass)
+    session = await client._get_http_session()
+
+    await client.async_close()
+    await client.async_close()
+
+    assert session.closed
+    assert client.http_session is None
 
 
 @pytest.mark.asyncio
@@ -736,7 +898,8 @@ async def test_make_token_request_returns_json_on_success(hass: HomeAssistant):
     client = make_client(hass)
     response = MagicMock()
     response.ok = True
-    response.json = AsyncMock(return_value={"access_token": "token"})
+    token_response = {"id_token": "id", "access_token": "token"}
+    response.json = AsyncMock(return_value=token_response)
 
     context_manager = AsyncMock()
     context_manager.__aenter__.return_value = response
@@ -748,7 +911,7 @@ async def test_make_token_request_returns_json_on_success(hass: HomeAssistant):
             "https://issuer/token", {"code": "abc"}
         )
 
-    assert payload == {"access_token": "token"}
+    assert payload == token_response
 
 
 @pytest.mark.asyncio
@@ -771,9 +934,11 @@ async def test_make_token_request_raises_invalid_on_non_400_http_error(
     session = MagicMock()
     session.post.return_value = context_manager
 
-    with patch.object(client, "_get_http_session", new=AsyncMock(return_value=session)):
-        with pytest.raises(OIDCTokenResponseInvalid):
-            await client._make_token_request("https://issuer/token", {"code": "abc"})
+    with (
+        patch.object(client, "_get_http_session", new=AsyncMock(return_value=session)),
+        pytest.raises(OIDCTokenResponseInvalid),
+    ):
+        await client._make_token_request("https://issuer/token", {"code": "abc"})
 
 
 @pytest.mark.asyncio
@@ -813,6 +978,8 @@ async def test_get_userinfo_raises_invalid_on_http_error(hass: HomeAssistant):
     session = MagicMock()
     session.get.return_value = context_manager
 
-    with patch.object(client, "_get_http_session", new=AsyncMock(return_value=session)):
-        with pytest.raises(OIDCUserinfoInvalid):
-            await client._get_userinfo("https://issuer/userinfo", "access")
+    with (
+        patch.object(client, "_get_http_session", new=AsyncMock(return_value=session)),
+        pytest.raises(OIDCUserinfoInvalid),
+    ):
+        await client._get_userinfo("https://issuer/userinfo", "access")

@@ -1,67 +1,94 @@
 {% extends "base.html" %}
-{% block title %}OIDC Login{% endblock %}
+{% block title %}{{ t('welcome.title') }}{% endblock %}
 {% block head %}
 {{ super() }}
 {% endblock %}
+{# Not in the app: leaving this page there would stop it from signing in #}
+{% block footer_start %}
+    {% if not code %}
+        <a id="device-page-link" href="{{ device_url }}" class="text-sm text-muted hover:text-foreground">
+            {{ t('welcome.enter_app_code') }}
+        </a>
+    {% endif %}
+{% endblock %}
 {% block content %}
+{% import "_alert.html" as ui %}
+{% import "_device_details.html" as details with context %}
 <div class="text-center">
-    <div id="signed-in" class="bg-blue-100 border border-blue-400 text-blue-700 px-4 py-3 rounded relative mb-8 hidden"
-        role="alert">
-        <p>You seem to be logged in already.</p>
-        <p><a href="/" class="text-blue-600 hover:underline hover:text-blue-700 font-bold">Open the Home Assistant
-                dashboard</a></p>
-    </div>
-
     {% if code %}
-        <div>
-            <p id="device-instructions">Please login to Home Assistant on another device and enter this code when asked:</p>
-            <div class="mt-4 text-3xl tracking-wide font-bold bg-gray-100 border border-gray-300 rounded-lg py-4 px-6 inline-block" id="device-code">
+        <div class="text-left">
+            {# The address is text, not a link: opening it here would leave the app's page #}
+            <ol id="device-instructions" class="list-decimal ps-6">
+                <li class="mb-6">
+                    {{ t('welcome.device_step_visit') }}
+                    <span id="device-url" class="block break-all font-medium text-primary select-all">{{ device_url }}</span>
+                    <span class="mt-1 block text-sm text-muted">{{ t('welcome.device_network_hint') }}</span>
+                </li>
+                <li>{{ t('welcome.device_step_code') }}</li>
+            </ol>
+            <div id="device-code" class="mt-4 w-full rounded-lg border border-divider bg-input py-4 text-center text-3xl font-medium tracking-wide">
                 {{ code }}
             </div>
-            <p class="mt-4 text-sm text-gray-600">
-                The login will continue automatically when you complete the login on your other device. Please keep the app open.
-            </p>
+            <div aria-live="polite">
+                <div id="device-waiting" class="mt-4">
+                    {% call ui.alert('info') %}{{ t('welcome.device_wait_hint') }}{% endcall %}
+                </div>
+                {# Replaces the steps and the code, so the change can't be missed #}
+                <div id="device-linked" class="py-4 text-center" hidden>
+                    <svg class="mx-auto h-12 w-12 animate-spin" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                        <circle class="stroke-divider" cx="24" cy="24" r="20" stroke-width="4" />
+                        <circle class="stroke-primary" cx="24" cy="24" r="20" stroke-width="4" stroke-linecap="round"
+                            stroke-dasharray="31.4 94.3" />
+                    </svg>
+                    <h1 class="mt-4 text-2xl font-normal">{{ t('welcome.device_linked_heading') }}</h1>
+                    <p class="mt-2">{{ t('welcome.device_linked') }}</p>
+                    {# The same rows as on the confirmation page, so they can be compared #}
+                    <p class="mt-4 text-sm text-muted">{{ t('welcome.device_linked_check') }}</p>
+                    <div class="mt-2">
+                        {{ details.box("device-linked", code, device_label, device_ip) }}
+                    </div>
+                </div>
+                <div id="device-expired" class="mt-4" hidden>
+                    {% call ui.alert('warning') %}{{ t('welcome.device_expired') }}{% endcall %}
+                </div>
+            </div>
+            <div class="text-center">
+                <button id="device-check-again" type="button"
+                    data-checking="{{ t('welcome.device_checking') }}"
+                    data-new-code="{{ t('welcome.device_new_code') }}"
+                    class="
+                        mt-4 text-sm font-medium text-primary hover:cursor-pointer rounded
+                        focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus
+                    ">{{ t('welcome.device_check_again') }}</button>
+            </div>
         </div>
-        <script>
-            const source = new EventSource('/auth/oidc/device-sse');
-
-            source.addEventListener('ready', function () {
-                source.close();
-
-                // Perform a POST request to the finish endpoint to complete the login.
-                const form = document.createElement('form');
-                form.method = 'POST';
-                form.action = '/auth/oidc/finish';
-                document.body.appendChild(form);
-                form.submit();
-            });
-
-            source.addEventListener('error', function () {
-                source.close();
-            });
-        </script>
+        <script src="{{ "/static/auth_oidc/device.js" | static_url }}"></script>
     {% else %}
-        <div>
-                <a id="login-button" href="/auth/oidc/redirect" class="
-                    w-full py-2 px-4 bg-blue-500 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 
-                    focus:outline-none focus:ring-2 focus:ring-blue-400 focus:ring-opacity-75
-                    hover:cursor-pointer
-                ">
-                Login with {{ name }}
+        <a id="login-button" href="/auth/oidc/redirect" class="
+            inline-flex items-center justify-center w-full h-10 px-4 bg-primary text-white font-medium leading-none rounded-full
+            transition-colors duration-150 ease-out hover:bg-primary-hover
+            focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus
+        ">
+                {{ t('welcome.login_with', name=name) }}
             </a>
-        </div>
     {% endif %}
 
     {% if other_link %}
-        <p class=" mt-4 text-sm text-center">
-            <a id="alternative-sign-in-link" href="{{ other_link }}" class="text-gray-600 hover:underline">Use alternative sign-in method</a>
-        </p>
+        <div class="relative my-4">
+            <div class="absolute inset-0 flex items-center" aria-hidden="true">
+                <div class="w-full border-t border-divider"></div>
+            </div>
+            <div class="relative flex justify-center">
+                <span class="bg-card px-4 text-sm text-muted">{{ t('welcome.or_login_with') }}</span>
+            </div>
+        </div>
+        <a id="alternative-sign-in-link" href="{{ other_link }}" class="
+            inline-flex items-center justify-center w-full h-10 px-4 bg-card text-foreground font-medium leading-none rounded-full
+            border border-divider transition-colors duration-150 ease-out hover:bg-input
+            focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus
+        ">
+            {{ t('welcome.default_login') }}
+        </a>
     {% endif %}
 </div>
-<script>
-    // Show the direct login button if we already have a token
-    if (localStorage.getItem('hassTokens')) {
-        document.getElementById('signed-in').classList.remove('hidden');
-    }
-</script>
 {% endblock %}

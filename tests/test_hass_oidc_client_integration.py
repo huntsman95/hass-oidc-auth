@@ -1,28 +1,31 @@
 """Tests for the OIDC client"""
 
-import base64
 import asyncio
+import base64
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
-from urllib.parse import parse_qs, unquote, urlparse, urlencode
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+
+import aiohttp
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.setup import async_setup_component
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.setup import async_setup_component
 
 from custom_components.auth_oidc import DOMAIN
-from custom_components.auth_oidc.provider import COOKIE_NAME
+from custom_components.auth_oidc.config.const import (
+    CLIENT_ID,
+    DISCOVERY_URL,
+)
+from custom_components.auth_oidc.tools.helpers import STATE_COOKIE_NAME
 from custom_components.auth_oidc.tools.oidc_client import (
     OIDCDiscoveryClient,
     OIDCDiscoveryInvalid,
 )
-from custom_components.auth_oidc.config.const import (
-    DISCOVERY_URL,
-    CLIENT_ID,
-)
 
+from .integration import get_state_store
 from .mocks.oidc_server import MockOIDCServer, mock_oidc_responses
 
 EXAMPLE_CLIENT_ID = "http://example.com/"
@@ -37,16 +40,21 @@ def encode_redirect_uri(redirect_uri: str) -> str:
     return base64.b64encode(redirect_uri.encode("utf-8")).decode("utf-8")
 
 
-def create_redirect_uri(client_id: str) -> str:
-    """Create a redirect URI for Home Assistant Android app."""
+def get_test_origin(client) -> str:
+    """Return the actual origin of the current HA test client."""
+    return str(client.make_url("/")).rstrip("/")
+
+
+def create_redirect_uri(client_id: str, origin: str | None = None) -> str:
+    """Create a redirect URI for the current HA test client origin."""
     params = {
         "response_type": "code",
         "redirect_uri": client_id,
         "client_id": client_id,
         "state": "example",
     }
-
-    return f"http://example.com/auth/authorize?{urlencode(params)}"
+    origin = origin or "http://example.com"
+    return f"{origin.rstrip('/')}/auth/authorize?{urlencode(params)}"
 
 
 async def get_welcome_for_client(client, redirect_uri: str) -> tuple[str, str, int]:
@@ -81,25 +89,53 @@ async def get_redirect_auth_url(client) -> str:
     return unquote(match.group(1))
 
 
-async def complete_callback_and_finish(client, code: str, state: str):
-    """Complete the callback and finish flow.
+async def get_code_from_provider(hass: HomeAssistant, authorization_url: str) -> str:
+    """Visit the mocked identity provider, which answers with an authorization code."""
+    async with async_get_clientsession(hass).get(authorization_url) as resp:
+        assert resp.status == 200
+        return (await resp.json())["code"]
 
-    Returns:
-        The state_id cookie value after completion
-    """
+
+def get_try_again_url(html: str) -> str:
+    """Return where the "Try again" button on an error page leads."""
+    match = re.search(r"href='([^']+)'[^>]*>\s*Try again", html)
+    assert match is not None, "Error page should have a Try again button"
+
+    return match.group(1)
+
+
+def clears_state_cookie(resp) -> bool:
+    """Return whether the response clears the state cookie."""
+    return f"{STATE_COOKIE_NAME}=;" in resp.headers.get("Set-Cookie", "")
+
+
+def get_device_code(html: str) -> str:
+    """Return the device code shown on the welcome page of a mobile client."""
+    match = re.search(r'id=["\']device-code["\'][^>]*>\s*([^<\s]+)\s*<', html)
+    assert match is not None, "Device code should be generated for mobile client"
+
+    return match.group(1)
+
+
+async def login_with_oidc(hass: HomeAssistant, client) -> None:
+    """Complete an OIDC login, which leaves a ready state cookie in the client."""
+    redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+    state, _, _ = await get_welcome_for_client(client, redirect_uri)
+
+    authorization_url = await get_redirect_auth_url(client)
+    code = await get_code_from_provider(hass, authorization_url)
+
+    await complete_callback_and_finish(client, code, state)
+
+
+async def complete_callback_and_finish(client, code: str, state: str):
+    """Complete the callback, which sends the browser straight back to Home Assistant."""
     resp = await client.get(
         f"/auth/oidc/callback?code={code}&state={state}",
         allow_redirects=False,
     )
     assert resp.status == 302
-    assert resp.headers["Location"].endswith("/auth/oidc/finish")
-
-    resp_finish = await client.get("/auth/oidc/finish", allow_redirects=False)
-    assert resp_finish.status == 200
-    finish_html = await resp_finish.text()
-    assert 'id="continue-on-this-device"' in finish_html
-    assert 'id="device-code-input"' in finish_html
-    assert 'id="approve-login-button"' in finish_html
+    assert resp.headers["Location"].endswith("skip_oidc_redirect=true")
 
 
 async def verify_back_redirect(client, expected_redirect_uri: str):
@@ -164,7 +200,7 @@ async def listen_for_sse_events(
         result = await asyncio.wait_for(stream_reader(), timeout=timeout_seconds)
         if result:
             return received_events
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise AssertionError(
             f"Timeout after {timeout_seconds}s waiting for '{expected_event}' event"
         ) from exc
@@ -196,7 +232,7 @@ async def test_full_oidc_flow(hass: HomeAssistant, hass_client):
 
     with mock_oidc_responses():
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
 
         # Go to welcome and get state cookie
         state, _, status = await get_welcome_for_client(client, redirect_uri)
@@ -220,7 +256,7 @@ async def test_full_oidc_flow(hass: HomeAssistant, hass_client):
         assert "scope" in query_params and query_params.get("scope") == [
             "openid profile groups"
         ]
-        assert "state" in query_params and query_params["state"]
+        assert query_params.get("state")
         assert query_params["state"][0] == state
         assert len(query_params["state"][0]) >= 16  # Ensure state is sufficiently long
         assert (
@@ -228,23 +264,16 @@ async def test_full_oidc_flow(hass: HomeAssistant, hass_client):
             and query_params["redirect_uri"]
             and query_params["redirect_uri"][0].endswith("/auth/oidc/callback")
         )
-        assert "nonce" in query_params and query_params["nonce"]
+        assert query_params.get("nonce")
         assert "code_challenge_method" in query_params and query_params.get(
             "code_challenge_method"
         ) == ["S256"]
-        assert "code_challenge" in query_params and query_params["code_challenge"]
-
-        session = async_get_clientsession(hass)
-        resp = session.get(authorization_url, allow_redirects=False)
-        assert resp.status == 200
+        assert query_params.get("code_challenge")
 
         # JSON response from mock server, normally would be interactive
-        json_parsed = await resp.json()
-        assert "code" in json_parsed and json_parsed["code"]
+        code = await get_code_from_provider(hass, authorization_url)
 
         # Now go back to the callback with a sample code
-        code = json_parsed["code"]
-
         await complete_callback_and_finish(client, code, state)
 
         # POST to finish without any POST body should result in 302 back to the original redirect_uri
@@ -260,18 +289,16 @@ async def test_login_flow_init_completes_with_state_cookie(
 
     with mock_oidc_responses():
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
 
         state, _, status = await get_welcome_for_client(client, redirect_uri)
         assert status == 200
 
         authorization_url = await get_redirect_auth_url(client)
-        session = async_get_clientsession(hass)
-        resp_auth = session.get(authorization_url, allow_redirects=False)
-        json_auth = await resp_auth.json()
+        code = await get_code_from_provider(hass, authorization_url)
 
         resp = await client.get(
-            f"/auth/oidc/callback?code={json_auth['code']}&state={state}",
+            f"/auth/oidc/callback?code={code}&state={state}",
             allow_redirects=False,
         )
         assert resp.status == 302
@@ -280,7 +307,7 @@ async def test_login_flow_init_completes_with_state_cookie(
         flow = await provider.async_login_flow({})
 
         fake_request = SimpleNamespace(
-            cookies={COOKIE_NAME: state},
+            cookies={STATE_COOKIE_NAME: state},
             remote="127.0.0.1",
         )
         with patch(
@@ -289,7 +316,7 @@ async def test_login_flow_init_completes_with_state_cookie(
             current_request.get.return_value = fake_request
             result = await flow.async_step_init({})
 
-        assert result["type"] == FlowResultType.CREATE_ENTRY
+        assert result.get("type") == FlowResultType.CREATE_ENTRY
 
 
 async def discovery_test_through_redirect(
@@ -298,7 +325,7 @@ async def discovery_test_through_redirect(
     """Test that discovery document retrieval fails gracefully through redirect endpoint."""
     with mock_oidc_responses(scenario):
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
 
         await client.get(
             f"/auth/oidc/welcome?redirect_uri={encode_redirect_uri(redirect_uri)}",
@@ -492,138 +519,88 @@ async def test_direct_jwks_fetch(hass: HomeAssistant):
         assert "keys" in jwks
 
 
-@pytest.mark.asyncio
-async def test_device_login_flow_two_browsers(hass: HomeAssistant, hass_client):
-    """Test device login flow with two separate browser sessions.
-
-    This simulates:
-    - Mobile device (Device 1) generating a device code and waiting via SSE
-    - Desktop browser (Device 2) completing full OAuth flow and linking the code
-    - Mobile device receiving ready event after code is linked
-    """
+async def test_device_waits_on_the_welcome_page(hass: HomeAssistant, hass_client):
+    """The app shows its code with everything the device script needs."""
     await setup(hass)
 
     with mock_oidc_responses():
-        # ==================== DEVICE 1: Mobile ====================
-        # Mobile client starts the login flow
         mobile_client = await hass_client()
-        mobile_redirect_uri = create_redirect_uri(MOBILE_CLIENT_ID)
-
-        mobile_state, mobile_html, status = await get_welcome_for_client(
-            mobile_client, mobile_redirect_uri
+        mobile_redirect_uri = create_redirect_uri(
+            MOBILE_CLIENT_ID, get_test_origin(mobile_client)
         )
-        assert status == 200
-        assert mobile_state is not None
-        assert 'id="device-instructions"' in mobile_html
-        assert 'id="device-code"' in mobile_html
 
-        # Extract device code from the welcome page.
-        # The code is rendered in a div with id="device-code".
-        device_code_match = re.search(
-            r'id=["\']device-code["\'][^>]*>\s*([^<\s]+)\s*<',
-            mobile_html,
-        )
-        assert device_code_match is not None, (
-            "Device code should be generated for mobile client"
-        )
-        mobile_device_code = device_code_match.group(1)
-        assert len(mobile_device_code) > 0
-
-        # ==================== DEVICE 2: Desktop ====================
-        # Desktop client in a separate session
-        desktop_client = await hass_client()
-        desktop_redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
-
-        desktop_state, _, status = await get_welcome_for_client(
-            desktop_client, desktop_redirect_uri
-        )
-        assert status in [200, 302]
-        assert desktop_state is not None
-
-        # Desktop goes through redirect to get the authorization URL
-        authorization_url = await get_redirect_auth_url(desktop_client)
-        assert authorization_url.startswith(MockOIDCServer.get_authorize_url())
-
-        # Desktop gets the authorization code from OIDC provider
-        session = async_get_clientsession(hass)
-        resp_auth = session.get(authorization_url, allow_redirects=False)
-        assert resp_auth.status == 200
-        json_auth = await resp_auth.json()
-        assert "code" in json_auth
-        desktop_code = json_auth["code"]
-
-        await complete_callback_and_finish(desktop_client, desktop_code, desktop_state)
-
-        # ==================== Mobile Device Finalizes Flow ====================
-        # Mobile device polls SSE and keeps the connection open throughout
-        resp_sse = await mobile_client.get(
-            "/auth/oidc/device-sse", allow_redirects=False
-        )
-        assert resp_sse.status == 200
-
-        # Listen for waiting events for up to 5 seconds
-        await listen_for_sse_events(resp_sse, "waiting", timeout_seconds=5)
-
-        # Actually submit the mobile code using POST
-        resp_code = await desktop_client.post(
-            "/auth/oidc/finish",
-            data={"device_code": mobile_device_code},
-            allow_redirects=False,
-        )
-        assert resp_code.status == 200
-        assert resp_code.headers.get("Content-Type", "").startswith("text/html")
-        html_code = await resp_code.text()
-        assert 'id="mobile-success-message"' in html_code
-        assert 'id="restart-login-button"' in html_code
-
-        # ==================== Mobile Device Receives Ready Event ====================
-        # After desktop flow is completed, mobile SSE should receive a ready event on same connection
-        await listen_for_sse_events(resp_sse, "ready", timeout_seconds=5)
-
-        # POST to finish without any POST body should result in 302 back to the original redirect_uri
-        await verify_back_redirect(mobile_client, mobile_redirect_uri)
-
-
-@pytest.mark.asyncio
-async def test_finish_rejects_device_code_when_state_not_ready(
-    hass: HomeAssistant, hass_client
-):
-    """Submitting a device code must fail if callback did not complete for this browser."""
-    await setup(hass)
-
-    with mock_oidc_responses():
-        # Device session that owns the device code.
-        mobile_client = await hass_client()
-        mobile_redirect_uri = create_redirect_uri(MOBILE_CLIENT_ID)
         _, mobile_html, status = await get_welcome_for_client(
             mobile_client, mobile_redirect_uri
         )
         assert status == 200
+        assert 'id="device-instructions"' in mobile_html
+        assert 'id="device-code"' in mobile_html
+        for element_id in (
+            "device-waiting",
+            "device-linked",
+            "device-expired",
+            "device-check-again",
+        ):
+            assert f'id="{element_id}"' in mobile_html
+        assert "/static/auth_oidc/device.js?v=" in mobile_html
 
-        device_code_match = re.search(
-            r'id=["\']device-code["\'][^>]*>\s*([^<\s]+)\s*<',
-            mobile_html,
-        )
-        assert device_code_match is not None
-        mobile_device_code = device_code_match.group(1)
+        # Leaving the page in the app would stop it from signing in
+        assert 'id="device-page-link"' not in mobile_html
 
-        # Separate browser starts but does not complete callback flow.
-        desktop_client = await hass_client()
-        desktop_redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
-        _, _, desktop_status = await get_welcome_for_client(
-            desktop_client, desktop_redirect_uri
-        )
-        assert desktop_status in [200, 302]
 
-        # Negative branch: try to finalize before desktop state has user info.
-        resp = await desktop_client.post(
-            "/auth/oidc/finish",
-            data={"device_code": mobile_device_code},
+async def test_try_again_after_identity_provider_error_keeps_redirect_uri(
+    hass: HomeAssistant, hass_client
+):
+    """After an identity provider error, "Try again" finishes for the app that
+    started the login, not for the web frontend."""
+    await setup(hass)
+
+    with mock_oidc_responses():
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(MOBILE_CLIENT_ID, get_test_origin(client))
+        state, _, _ = await get_welcome_for_client(client, redirect_uri)
+        await get_redirect_auth_url(client)
+
+        denied = await client.get(
+            f"/auth/oidc/callback?error=access_denied&state={state}",
             allow_redirects=False,
         )
-        assert resp.status == 400
-        text = await resp.text()
-        assert "Failed to link state to device code" in text
+        assert denied.status == 400
+        assert not clears_state_cookie(denied)
+
+        retry_url = get_try_again_url(await denied.text())
+        assert retry_url == "/auth/oidc/redirect"
+
+        authorization_url = await get_redirect_auth_url(client)
+        code = await get_code_from_provider(hass, authorization_url)
+        await complete_callback_and_finish(client, code, state)
+
+        await verify_back_redirect(client, redirect_uri)
+
+
+async def test_failed_new_login_forgets_the_previous_user(
+    hass: HomeAssistant, hass_client
+):
+    """Logging in again on a ready login and failing leaves no user to finish with."""
+    await setup(hass)
+
+    with mock_oidc_responses() as server:
+        browser = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(browser))
+        state, _, _ = await get_welcome_for_client(browser, redirect_uri)
+        code = await get_code_from_provider(hass, await get_redirect_auth_url(browser))
+        await complete_callback_and_finish(browser, code, state)
+
+        # Start over at the identity provider, and fail this time
+        code = await get_code_from_provider(hass, await get_redirect_auth_url(browser))
+        server.failing_paths["/token"] = aiohttp.ClientConnectionError()
+        failed = await browser.get(
+            f"/auth/oidc/callback?code={code}&state={state}",
+            allow_redirects=False,
+        )
+        assert failed.status == 500
+
+        assert not get_state_store(hass).is_state_ready(state, "127.0.0.1")
 
 
 @pytest.mark.asyncio
@@ -636,27 +613,26 @@ async def test_callback_shows_error_if_userinfo_save_fails(
     with (
         mock_oidc_responses(),
         patch(
-            "custom_components.auth_oidc.provider.OpenIDAuthProvider.async_save_user_info",
-            new=AsyncMock(return_value=False),
+            "custom_components.auth_oidc.stores.state_store.StateStore.set_userinfo_for_state",
+            new=MagicMock(return_value=False),
         ),
     ):
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
         state, _, status = await get_welcome_for_client(client, redirect_uri)
         assert status == 200
 
         authorization_url = await get_redirect_auth_url(client)
-        session = async_get_clientsession(hass)
-        resp_auth = session.get(authorization_url, allow_redirects=False)
-        json_auth = await resp_auth.json()
+        code = await get_code_from_provider(hass, authorization_url)
 
         resp = await client.get(
-            f"/auth/oidc/callback?code={json_auth['code']}&state={state}",
+            f"/auth/oidc/callback?code={code}&state={state}",
             allow_redirects=False,
         )
         assert resp.status == 500
         text = await resp.text()
         assert "Failed to save user information, session probably expired." in text
+        assert clears_state_cookie(resp)
 
 
 @pytest.mark.asyncio
@@ -680,18 +656,16 @@ async def test_callback_rejects_nonce_mismatch(hass: HomeAssistant, hass_client)
         ),
     ):
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
 
         state, _, status = await get_welcome_for_client(client, redirect_uri)
         assert status == 200
 
         authorization_url = await get_redirect_auth_url(client)
-        session = async_get_clientsession(hass)
-        resp_auth = session.get(authorization_url, allow_redirects=False)
-        json_auth = await resp_auth.json()
+        code = await get_code_from_provider(hass, authorization_url)
 
         resp = await client.get(
-            f"/auth/oidc/callback?code={json_auth['code']}&state={state}",
+            f"/auth/oidc/callback?code={code}&state={state}",
             allow_redirects=False,
         )
         assert resp.status == 500
@@ -706,16 +680,13 @@ async def test_callback_replay_is_rejected(hass: HomeAssistant, hass_client):
 
     with mock_oidc_responses():
         client = await hass_client()
-        redirect_uri = create_redirect_uri(WEB_CLIENT_ID)
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
 
         state, _, status = await get_welcome_for_client(client, redirect_uri)
         assert status == 200
 
         authorization_url = await get_redirect_auth_url(client)
-        session = async_get_clientsession(hass)
-        resp_auth = session.get(authorization_url, allow_redirects=False)
-        json_auth = await resp_auth.json()
-        code = json_auth["code"]
+        code = await get_code_from_provider(hass, authorization_url)
 
         # First callback should succeed.
         first = await client.get(
@@ -729,6 +700,152 @@ async def test_callback_replay_is_rejected(hass: HomeAssistant, hass_client):
             f"/auth/oidc/callback?code={code}&state={state}",
             allow_redirects=False,
         )
-        assert replay.status == 500
-        replay_text = await replay.text()
-        assert "Failed to get user details" in replay_text
+        assert replay.status == 400
+        assert "Invalid state, please restart login." in await replay.text()
+
+        # Going back to the callback doesn't throw away the finished login
+        assert not clears_state_cookie(replay)
+        await verify_back_redirect(client, redirect_uri)
+
+
+@pytest.mark.parametrize(
+    ("path", "error"),
+    [
+        ("/token", aiohttp.ClientConnectionError("Connection refused")),
+        ("/jwks", TimeoutError()),
+        ("/userinfo", aiohttp.ContentTypeError(MagicMock(), ())),
+        ("/userinfo", ValueError("Expecting value")),
+    ],
+    ids=["token-connection", "jwks-timeout", "userinfo-not-json", "userinfo-bad-json"],
+)
+async def test_callback_shows_error_when_identity_provider_fails(
+    hass: HomeAssistant, hass_client, path: str, error: Exception
+):
+    """Network errors and bad responses from the identity provider give a login error."""
+    await setup(hass)
+
+    with mock_oidc_responses() as server:
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+        state, _, _ = await get_welcome_for_client(client, redirect_uri)
+
+        authorization_url = await get_redirect_auth_url(client)
+        code = await get_code_from_provider(hass, authorization_url)
+
+        server.failing_paths[path] = error
+        resp = await client.get(
+            f"/auth/oidc/callback?code={code}&state={state}",
+            allow_redirects=False,
+        )
+
+        assert resp.status == 500
+        assert "Failed to get user details" in await resp.text()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "userinfo_other_subject",
+        "userinfo_not_object",
+        "id_token_without_exp",
+        "id_token_without_iat",
+        "jwks_not_object",
+        "jwks_keys_not_objects",
+        "jwks_key_not_base64",
+    ],
+)
+async def test_callback_rejects_invalid_identity_provider_data(
+    hass: HomeAssistant, hass_client, scenario: str
+):
+    """Userinfo about another user, an ID token without exp or iat, or a
+    malformed JWKS gives a login error instead of a login or a crash."""
+    await setup(hass)
+
+    with mock_oidc_responses(scenario):
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+        state, _, _ = await get_welcome_for_client(client, redirect_uri)
+        code = await get_code_from_provider(hass, await get_redirect_auth_url(client))
+
+        resp = await client.get(
+            f"/auth/oidc/callback?code={code}&state={state}",
+            allow_redirects=False,
+        )
+
+        assert resp.status == 500
+        assert "Failed to get user details" in await resp.text()
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "logged"),
+    [
+        ("/jwks", 500, "Error fetching JWKS"),
+        ("/token", 400, "did you forget the client_secret?"),
+        ("/token", 500, "Unexpected error exchanging token"),
+    ],
+    ids=["jwks-500", "token-400", "token-500"],
+)
+async def test_callback_shows_error_on_identity_provider_http_error(
+    hass: HomeAssistant, hass_client, caplog, path: str, status: int, logged: str
+):
+    """An HTTP error from the identity provider gives a login error, and the
+    log says which request failed."""
+    await setup(hass)
+
+    with mock_oidc_responses() as server:
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+        state, _, _ = await get_welcome_for_client(client, redirect_uri)
+        code = await get_code_from_provider(hass, await get_redirect_auth_url(client))
+
+        server.response_overrides[path] = ({"error": "server_error"}, status)
+        resp = await client.get(
+            f"/auth/oidc/callback?code={code}&state={state}",
+            allow_redirects=False,
+        )
+
+        assert resp.status == 500
+        assert "Failed to get user details" in await resp.text()
+        assert logged in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "logged"),
+    [(404, "Discovery document not found"), (500, "Error fetching discovery")],
+    ids=["not-found", "server-error"],
+)
+async def test_redirect_shows_error_on_discovery_http_error(
+    hass: HomeAssistant, hass_client, caplog, status: int, logged: str
+):
+    """An HTTP error for the discovery document gives the misconfigured page."""
+    await setup(hass)
+
+    with mock_oidc_responses() as server:
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+        await get_welcome_for_client(client, redirect_uri)
+
+        server.response_overrides["/.well-known/openid-configuration"] = ({}, status)
+        resp = await client.get("/auth/oidc/redirect", allow_redirects=False)
+
+        assert resp.status == 500
+        assert "Integration is misconfigured" in await resp.text()
+        assert logged in caplog.text
+
+
+async def test_redirect_shows_error_when_discovery_times_out(
+    hass: HomeAssistant, hass_client
+):
+    """A discovery timeout gives the misconfigured page instead of a bare 500."""
+    await setup(hass)
+
+    with mock_oidc_responses() as server:
+        client = await hass_client()
+        redirect_uri = create_redirect_uri(WEB_CLIENT_ID, get_test_origin(client))
+        await get_welcome_for_client(client, redirect_uri)
+
+        server.failing_paths["/.well-known/openid-configuration"] = TimeoutError()
+        resp = await client.get("/auth/oidc/redirect", allow_redirects=False)
+
+        assert resp.status == 500
+        assert "Integration is misconfigured" in await resp.text()

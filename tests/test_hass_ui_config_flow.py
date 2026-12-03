@@ -1,38 +1,89 @@
 """Tests for the UI config flow"""
 
-import pytest
+# Flow results are TypedDicts with optional keys, a missing key fails the test anyway
+# pyright: reportTypedDictNotRequiredAccess=false
 
+from types import MappingProxyType
+
+import pytest
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-
+from homeassistant.setup import async_setup_component
 
 from custom_components.auth_oidc import DOMAIN
 from custom_components.auth_oidc.config.const import (
-    OIDC_PROVIDERS,
+    CLAIMS,
+    CLAIMS_DISPLAY_NAME,
+    CLAIMS_GROUPS,
+    CLAIMS_USERNAME,
     CLIENT_ID,
     CLIENT_SECRET,
     DISCOVERY_URL,
     DISPLAY_NAME,
     FEATURES,
-    FEATURES_AUTOMATIC_USER_LINKING,
     FEATURES_AUTOMATIC_PERSON_CREATION,
+    FEATURES_AUTOMATIC_USER_LINKING,
     FEATURES_INCLUDE_GROUPS_SCOPE,
-    CLAIMS,
-    CLAIMS_DISPLAY_NAME,
-    CLAIMS_GROUPS,
-    CLAIMS_USERNAME,
-    ROLES,
+    FEATURES_REQUIRE_EXISTING_USER,
+    OIDC_PROVIDERS,
     ROLE_ADMINS,
     ROLE_USERS,
+    ROLES,
 )
 
 from .mocks.oidc_server import MockOIDCServer, mock_oidc_responses
+from .test_hass_auth_provider import get_login_state, login_user
 
 DEMO_CLIENT_ID = "testing_example_client_id"
 DEMO_CLIENT_SECRET = "faz"
 DEMO_ADMIN_ROLE = "boo"
 DEMO_USER_ROLE = "far"
+
+
+async def async_add_entry(
+    hass: HomeAssistant, groups: bool = True
+) -> config_entries.ConfigEntry:
+    """Add a config entry as the full config flow would create it,
+    with or without the groups step."""
+    data = {
+        "provider": "authentik",
+        CLIENT_ID: DEMO_CLIENT_ID,
+        CLIENT_SECRET: DEMO_CLIENT_SECRET,
+        DISCOVERY_URL: MockOIDCServer.get_discovery_url(),
+        DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
+        FEATURES: {
+            FEATURES_AUTOMATIC_USER_LINKING: False,
+            FEATURES_AUTOMATIC_PERSON_CREATION: True,
+            FEATURES_INCLUDE_GROUPS_SCOPE: groups,
+        },
+        CLAIMS: {
+            CLAIMS_DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["claims"]["display_name"],
+            CLAIMS_USERNAME: OIDC_PROVIDERS["authentik"]["claims"]["username"],
+            CLAIMS_GROUPS: OIDC_PROVIDERS["authentik"]["claims"]["groups"],
+        },
+    }
+    if groups:
+        data[ROLES] = {ROLE_ADMINS: DEMO_ADMIN_ROLE, ROLE_USERS: DEMO_USER_ROLE}
+
+    entry = config_entries.ConfigEntry(
+        version=1,
+        minor_version=0,
+        domain=DOMAIN,
+        title=OIDC_PROVIDERS["authentik"]["name"],
+        data=data,
+        source=config_entries.SOURCE_USER,
+        entry_id="1",
+        unique_id="test_unique_id",
+        options={},
+        pref_disable_new_entities=False,
+        pref_disable_polling=False,
+        discovery_keys=MappingProxyType({}),
+        subentries_data=None,
+    )
+
+    await hass.config_entries.async_add(entry)
+    return entry
 
 
 @pytest.mark.asyncio
@@ -133,7 +184,10 @@ async def test_full_config_flow_success(hass: HomeAssistant):
         assert result["errors"] == {}
 
         # Fill in the user linking config
-        user_input_step_user_linking = {"enable_user_linking": False}
+        user_input_step_user_linking = {
+            "enable_user_linking": False,
+            "require_existing_user": True,
+        }
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], user_input_step_user_linking
         )
@@ -150,6 +204,7 @@ async def test_full_config_flow_success(hass: HomeAssistant):
             DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
             FEATURES: {
                 FEATURES_AUTOMATIC_USER_LINKING: False,
+                FEATURES_REQUIRE_EXISTING_USER: True,
                 FEATURES_AUTOMATIC_PERSON_CREATION: True,
                 FEATURES_INCLUDE_GROUPS_SCOPE: True,
             },
@@ -175,43 +230,7 @@ async def test_full_config_flow_success(hass: HomeAssistant):
 async def test_options_flow_success(hass: HomeAssistant):
     """Test a successful options flow."""
 
-    # First, set up an initial config entry as in the full config flow
-    initial_data = {
-        "provider": "authentik",
-        CLIENT_ID: DEMO_CLIENT_ID,
-        CLIENT_SECRET: DEMO_CLIENT_SECRET,
-        DISCOVERY_URL: MockOIDCServer.get_discovery_url(),
-        DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
-        FEATURES: {
-            FEATURES_AUTOMATIC_USER_LINKING: False,
-            FEATURES_AUTOMATIC_PERSON_CREATION: True,
-            FEATURES_INCLUDE_GROUPS_SCOPE: True,
-        },
-        CLAIMS: {
-            CLAIMS_DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["claims"]["display_name"],
-            CLAIMS_USERNAME: OIDC_PROVIDERS["authentik"]["claims"]["username"],
-            CLAIMS_GROUPS: OIDC_PROVIDERS["authentik"]["claims"]["groups"],
-        },
-        ROLES: {ROLE_ADMINS: DEMO_ADMIN_ROLE, ROLE_USERS: DEMO_USER_ROLE},
-    }
-
-    entry = config_entries.ConfigEntry(
-        version=1,
-        minor_version=0,
-        domain=DOMAIN,
-        title=OIDC_PROVIDERS["authentik"]["name"],
-        data=initial_data,
-        source=config_entries.SOURCE_USER,
-        entry_id="1",
-        unique_id="test_unique_id",
-        options={},
-        pref_disable_new_entities=False,
-        pref_disable_polling=False,
-        discovery_keys=[],
-        subentries_data=None,
-    )
-
-    await hass.config_entries.async_add(entry)
+    entry = await async_add_entry(hass)
 
     # Start the reconfigure flow
     result = await hass.config_entries.options.async_init(entry.entry_id)
@@ -229,6 +248,7 @@ async def test_options_flow_success(hass: HomeAssistant):
     expected_keys = {
         "admin_group",
         "enable_user_linking",
+        "require_existing_user",
         "enable_groups",
         "user_group",
     }
@@ -236,6 +256,7 @@ async def test_options_flow_success(hass: HomeAssistant):
 
     # Change the client_id and client_secret
     new_enable_linking = True
+    new_require_existing_user = True
     new_enable_groups = True
     new_admin_group = "bazzbbb"
     new_user_group = "foobar"
@@ -244,6 +265,7 @@ async def test_options_flow_success(hass: HomeAssistant):
         result["flow_id"],
         {
             "enable_user_linking": new_enable_linking,
+            "require_existing_user": new_require_existing_user,
             "enable_groups": new_enable_groups,
             "admin_group": new_admin_group,
             "user_group": new_user_group,
@@ -264,6 +286,10 @@ async def test_options_flow_success(hass: HomeAssistant):
     assert (
         entries[0].data[FEATURES][FEATURES_AUTOMATIC_USER_LINKING] == new_enable_linking
     )
+    assert (
+        entries[0].data[FEATURES][FEATURES_REQUIRE_EXISTING_USER]
+        == new_require_existing_user
+    )
     assert entries[0].data[FEATURES][FEATURES_INCLUDE_GROUPS_SCOPE] == new_enable_groups
     assert entries[0].data[ROLES][ROLE_ADMINS] == new_admin_group
     assert entries[0].data[ROLES][ROLE_USERS] == new_user_group
@@ -273,43 +299,7 @@ async def test_options_flow_success(hass: HomeAssistant):
 async def test_reconfigure_flow_success(hass: HomeAssistant):
     """Test a successful reconfigure flow."""
 
-    # First, set up an initial config entry as in the full config flow
-    initial_data = {
-        "provider": "authentik",
-        CLIENT_ID: DEMO_CLIENT_ID,
-        CLIENT_SECRET: DEMO_CLIENT_SECRET,
-        DISCOVERY_URL: MockOIDCServer.get_discovery_url(),
-        DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
-        FEATURES: {
-            FEATURES_AUTOMATIC_USER_LINKING: False,
-            FEATURES_AUTOMATIC_PERSON_CREATION: True,
-            FEATURES_INCLUDE_GROUPS_SCOPE: True,
-        },
-        CLAIMS: {
-            CLAIMS_DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["claims"]["display_name"],
-            CLAIMS_USERNAME: OIDC_PROVIDERS["authentik"]["claims"]["username"],
-            CLAIMS_GROUPS: OIDC_PROVIDERS["authentik"]["claims"]["groups"],
-        },
-        ROLES: {ROLE_ADMINS: DEMO_ADMIN_ROLE, ROLE_USERS: DEMO_USER_ROLE},
-    }
-
-    entry = config_entries.ConfigEntry(
-        version=1,
-        minor_version=0,
-        domain=DOMAIN,
-        title=OIDC_PROVIDERS["authentik"]["name"],
-        data=initial_data,
-        source=config_entries.SOURCE_USER,
-        entry_id="1",
-        unique_id="test_unique_id",
-        options={},
-        pref_disable_new_entities=False,
-        pref_disable_polling=False,
-        discovery_keys=[],
-        subentries_data=None,
-    )
-
-    await hass.config_entries.async_add(entry)
+    entry = await async_add_entry(hass)
 
     # Start async_step_reconfigure to reconfigure the entry
     result = await hass.config_entries.flow.async_init(
@@ -347,13 +337,15 @@ async def test_reconfigure_flow_success(hass: HomeAssistant):
         },
     )
 
-    # Should finish and update the entry data
+    # Should save the entry data and ask for a restart
     assert result["type"] == FlowResultType.ABORT
-    assert result["reason"] == "reconfigure_successful"
+    assert result["reason"] == "reconfigure_restart_required"
 
-    # Verify that the config entry was loaded into Home Assistant
+    # The running provider can't be unloaded, so the entry stays loaded
+    await hass.async_block_till_done()
     entries = hass.config_entries.async_entries(DOMAIN)
     assert len(entries) == 1
+    assert entries[0].state is config_entries.ConfigEntryState.LOADED
     assert entries[0].data[CLIENT_ID] == new_client_id
     assert entries[0].data[CLIENT_SECRET] == new_client_secret
 
@@ -361,42 +353,7 @@ async def test_reconfigure_flow_success(hass: HomeAssistant):
 @pytest.mark.asyncio
 async def test_reconfigure_flow_rejects_invalid_client_id(hass: HomeAssistant):
     """Reconfigure should keep the form open when the client ID is invalid."""
-    initial_data = {
-        "provider": "authentik",
-        CLIENT_ID: DEMO_CLIENT_ID,
-        CLIENT_SECRET: DEMO_CLIENT_SECRET,
-        DISCOVERY_URL: MockOIDCServer.get_discovery_url(),
-        DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
-        FEATURES: {
-            FEATURES_AUTOMATIC_USER_LINKING: False,
-            FEATURES_AUTOMATIC_PERSON_CREATION: True,
-            FEATURES_INCLUDE_GROUPS_SCOPE: True,
-        },
-        CLAIMS: {
-            CLAIMS_DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["claims"]["display_name"],
-            CLAIMS_USERNAME: OIDC_PROVIDERS["authentik"]["claims"]["username"],
-            CLAIMS_GROUPS: OIDC_PROVIDERS["authentik"]["claims"]["groups"],
-        },
-        ROLES: {ROLE_ADMINS: DEMO_ADMIN_ROLE, ROLE_USERS: DEMO_USER_ROLE},
-    }
-
-    entry = config_entries.ConfigEntry(
-        version=1,
-        minor_version=0,
-        domain=DOMAIN,
-        title=OIDC_PROVIDERS["authentik"]["name"],
-        data=initial_data,
-        source=config_entries.SOURCE_USER,
-        entry_id="1",
-        unique_id="test_unique_id",
-        options={},
-        pref_disable_new_entities=False,
-        pref_disable_polling=False,
-        discovery_keys=[],
-        subentries_data=None,
-    )
-
-    await hass.config_entries.async_add(entry)
+    entry = await async_add_entry(hass)
 
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
@@ -413,48 +370,13 @@ async def test_reconfigure_flow_rejects_invalid_client_id(hass: HomeAssistant):
 
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
-    assert result["errors"]["client_id"] == "invalid_client_id"
+    assert result["errors"] == {"client_id": "invalid_client_id"}
 
 
 @pytest.mark.asyncio
 async def test_reconfigure_flow_keeps_client_secret_when_blank(hass: HomeAssistant):
     """Submitting a blank secret should keep the existing client secret."""
-    initial_data = {
-        "provider": "authentik",
-        CLIENT_ID: DEMO_CLIENT_ID,
-        CLIENT_SECRET: DEMO_CLIENT_SECRET,
-        DISCOVERY_URL: MockOIDCServer.get_discovery_url(),
-        DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["name"],
-        FEATURES: {
-            FEATURES_AUTOMATIC_USER_LINKING: False,
-            FEATURES_AUTOMATIC_PERSON_CREATION: True,
-            FEATURES_INCLUDE_GROUPS_SCOPE: True,
-        },
-        CLAIMS: {
-            CLAIMS_DISPLAY_NAME: OIDC_PROVIDERS["authentik"]["claims"]["display_name"],
-            CLAIMS_USERNAME: OIDC_PROVIDERS["authentik"]["claims"]["username"],
-            CLAIMS_GROUPS: OIDC_PROVIDERS["authentik"]["claims"]["groups"],
-        },
-        ROLES: {ROLE_ADMINS: DEMO_ADMIN_ROLE, ROLE_USERS: DEMO_USER_ROLE},
-    }
-
-    entry = config_entries.ConfigEntry(
-        version=1,
-        minor_version=0,
-        domain=DOMAIN,
-        title=OIDC_PROVIDERS["authentik"]["name"],
-        data=initial_data,
-        source=config_entries.SOURCE_USER,
-        entry_id="1",
-        unique_id="test_unique_id",
-        options={},
-        pref_disable_new_entities=False,
-        pref_disable_polling=False,
-        discovery_keys=[],
-        subentries_data=None,
-    )
-
-    await hass.config_entries.async_add(entry)
+    entry = await async_add_entry(hass)
 
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
@@ -470,7 +392,7 @@ async def test_reconfigure_flow_keeps_client_secret_when_blank(hass: HomeAssista
     )
 
     assert result["type"] == FlowResultType.ABORT
-    assert result["reason"] == "reconfigure_successful"
+    assert result["reason"] == "reconfigure_restart_required"
 
     updated_entry = hass.config_entries.async_get_entry(entry.entry_id)
     assert updated_entry is not None
@@ -537,25 +459,40 @@ async def test_user_flow_aborts_when_yaml_configured(hass: HomeAssistant):
     assert result["reason"] == "yaml_configured"
 
 
+async def test_entry_fails_setup_when_yaml_configured(hass: HomeAssistant):
+    """An existing UI entry next to YAML config fails instead of setting up twice."""
+    yaml_config = {CLIENT_ID: "yaml", DISCOVERY_URL: MockOIDCServer.get_discovery_url()}
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: yaml_config})
+
+    entry = await async_add_entry(hass)
+
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+    assert len(hass.auth.get_auth_providers(DOMAIN)) == 1
+
+
+@pytest.mark.parametrize(
+    ("groups", "is_admin"),
+    [(True, True), (False, False)],
+    ids=["groups-on", "groups-off"],
+)
+async def test_groups_toggle_decides_admin_role(
+    hass: HomeAssistant, hass_client, groups: bool, is_admin: bool
+):
+    """Only with groups turned on does a group grant the admin role. The identity
+    provider sends the configured admin group and the default "admins" group."""
+    await async_add_entry(hass, groups=groups)
+
+    with mock_oidc_responses("admin_groups"):
+        state_id = await get_login_state(hass, hass_client)
+        user = await login_user(hass, state_id)
+
+    assert user.is_admin is is_admin
+
+
 @pytest.mark.asyncio
 async def test_user_flow_aborts_when_entry_already_exists(hass: HomeAssistant):
     """The flow should not create a second OIDC config entry."""
-    entry = config_entries.ConfigEntry(
-        version=1,
-        minor_version=0,
-        domain=DOMAIN,
-        title=OIDC_PROVIDERS["authentik"]["name"],
-        data={"provider": "authentik"},
-        source=config_entries.SOURCE_USER,
-        entry_id="1",
-        unique_id="test_unique_id",
-        options={},
-        pref_disable_new_entities=False,
-        pref_disable_polling=False,
-        discovery_keys=[],
-        subentries_data=None,
-    )
-    await hass.config_entries.async_add(entry)
+    await async_add_entry(hass)
 
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
@@ -581,7 +518,7 @@ async def test_discovery_url_validation_rejects_invalid_url(hass: HomeAssistant)
 
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "discovery_url"
-    assert result["errors"]["discovery_url"] == "invalid_url_format"
+    assert result["errors"] == {"discovery_url": "invalid_url_format"}
 
 
 @pytest.mark.asyncio
